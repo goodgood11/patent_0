@@ -4,8 +4,10 @@
 2) 선정용에서 연도 t(2023–2026)별 과잉 어휘 E_t를 고른다.
    q_t(w) = p_2022 + (t−2022)·max(p_2022 − p_2021, 0)  (반사실 빈도, Kobak)
    기준: (r=p/q ≥ 2 & p ≥ 0.001) 또는 (δ=p−q ≥ 0.005 & r ≥ 1.2)
-   + 문체성 필터: 7개 분야 중 5개 이상에서 같은 방향으로 증가(주제어는 특정 분야에만 몰림)
-   + 명시적 주제어(llm, chatgpt, covid 등) 제외
+   + 문체성 필터: 7개 분야 중 6개 이상에서 같은 방향으로 증가(주제어는 특정 분야에만 몰림)
+   + 사전 추세 필터: 2021→2022 증가폭이 2022 빈도의 25% 이하
+   + 명시적 주제어(llm, chatgpt, covid 등) 제외, 과잉 폭 상위 50개
+   + 영어 초록만 사용(비영어 초록 비율이 2023년 7% → 2026년 14%로 늘어 오탐 유발)
 3) 평가용에서
    - 하한 추정 Δ_t = p_t(E_t 중 하나 이상 포함) − 반사실값  (LLM 가공 초록 비율의 하한)
    - 고정 14개 marker(S2)와 '2024년 어휘 고정' 탐지기와 비교 → 2025–26 탐지력 감소의 원인 진단
@@ -29,8 +31,14 @@ TOPICAL = {"llm", "llms", "chatgpt", "gpt", "generative", "language", "languages
            "agent", "agents", "agentic", "multimodal", "prompt", "prompts", "prompting", "diffusion",
            "foundation", "openai", "gemini", "claude", "copilot", "artificial", "intelligence"}
 POST = [2023, 2024, 2025, 2026]
+TOPK = 50   # 과잉 폭(δ) 상위 K개만 사용: 희귀어·잡음 억제
 
 df = pd.read_csv(ROOT / ".corpus_abstracts.csv.gz")
+# 영어 초록만 사용: 2025–26년 비영어 초록 증가(구성 변화)가 과잉 어휘로 오인되는 것을 방지
+from detector import is_english  # noqa: E402
+eng_share = df.assign(e=df.text.map(is_english)).groupby("year").e.mean()
+print("영어 초록 비율:", eng_share.round(3).to_dict())
+df = df[df.text.map(is_english)].reset_index(drop=True)
 rng = np.random.default_rng(0)
 df["half"] = np.where(rng.random(len(df)) < 0.5, "select", "eval")
 print("말뭉치:", len(df), df.groupby("year").size().to_dict())
@@ -65,12 +73,17 @@ for t in POST:
     p = P[t]
     r, d = p / q, p - q
     up = sum((PF[(f, t)] > counterfactual(PF[(f, 2021)], PF[(f, 2022)], t)).astype(int) for f in fields)
-    cand = (((r >= 2) & (p >= 1e-3)) | ((d >= 0.005) & (r >= 1.2))) & (up >= 5) & keep_cols
+    stable_pre = np.maximum(P[2022] - P[2021], 0) <= 0.25 * np.maximum(P[2022], 1e-5)  # 사전 증가 추세 없음
+    cand = (((r >= 2) & (p >= 1e-3)) | ((d >= 0.005) & (r >= 1.2))) & (up >= 6) & keep_cols & stable_pre
     tb = pd.DataFrame({"word": vocab[cand], "p": p[cand], "q": q[cand], "ratio": r[cand],
-                       "delta": d[cand], "n_fields_up": up[cand], "year": t}).sort_values("ratio", ascending=False)
+                       "delta": d[cand], "n_fields_up": up[cand], "year": t})
+    n_cand = len(tb)
+    rare = tb[(tb.q < 0.01) & (tb.ratio >= 2)].word.tolist()   # 하한 추정용(포화 방지)
+    det.setdefault("rare", {})[str(t)] = rare
+    tb = tb.sort_values("delta", ascending=False).head(TOPK).sort_values("ratio", ascending=False)
     tables.append(tb)
     det["years"][str(t)] = {w: float(np.log(x)) for w, x in zip(tb.word, tb.ratio)}
-    print(f"\n{t}: 과잉 어휘 {len(tb)}개; 상위 25:", ", ".join(tb.word.head(25)))
+    print(f"\n{t}: 후보 {n_cand}개 → 과잉 폭 상위 {len(tb)}개; 과잉비 순 상위 25:", ", ".join(tb.word.head(25)))
 allw = pd.concat(tables)
 allw.to_csv(OUT / "s10_excess_words.csv", index=False)
 
@@ -111,7 +124,9 @@ def frac_any(words, y):
 old_re = re.compile(r"\b(" + "|".join(m[:-1] if m.endswith("e") else m for m in MARKERS) + r")\w*", re.I)
 old_words = [w for w in vocab if old_re.fullmatch(w)]
 rows = []
-for name, getset in [("year_specific", lambda t: sets[t]), ("frozen_2024", lambda t: sets[2024]),
+rare_sets = {t: set(det["rare"][str(t)]) for t in POST}
+for name, getset in [("rare_year_specific", lambda t: rare_sets[t]), ("rare_frozen_2024", lambda t: rare_sets[2024]),
+                     ("top50_year_specific", lambda t: sets[t]),
                      ("fixed_14_markers", lambda t: set(old_words))]:
     for t in POST:
         G = getset(t)
@@ -128,12 +143,12 @@ print("\nLLM 가공 초록 비율의 하한(Δ, 평가용 절반, 분야 균등 
 fl = []
 for f in fields:
     for t in POST:
-        G = sets[t]
+        G = rare_sets[t]
         pf = {y: any_of(G, ev & (df.year.values == y) & (df.field.values == f)).mean() for y in (2021, 2022, t)}
         fl.append({"field": f, "year": t, "lower_bound_delta": pf[t] - counterfactual(pf[2021], pf[2022], t)})
 fl = pd.DataFrame(fl)
 fl.to_csv(OUT / "s10_lower_bound_by_field.csv", index=False)
-print("\n분야별 하한(연도별 어휘):\n", fl.pivot(index="year", columns="field", values="lower_bound_delta").round(3).to_string())
+print("\n분야별 하한(연도별 희귀 과잉 어휘):\n", fl.pivot(index="year", columns="field", values="lower_bound_delta").round(3).to_string())
 
 # 4) 논문 점수와 임계값
 from detector import Detector  # noqa: E402
@@ -157,7 +172,7 @@ print("\n평가용 초록의 연도별 플래그율 (새 탐지기: 연도별 �
 print("임계값:", {k: round(v, 3) for k, v in thr.items()})
 
 fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
-for name, d in lb.groupby("detector"):
+for name, d in lb[lb.detector != "top50_year_specific"].groupby("detector"):
     axes[0].plot(d.year, d.lower_bound_delta * 100, "o-", label=name)
 axes[0].set_title("Lower bound of LLM-processed abstracts (%, Δ vs counterfactual)")
 axes[0].legend(fontsize=8); axes[0].axhline(0, color="k", lw=0.5)
