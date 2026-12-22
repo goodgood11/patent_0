@@ -7,3 +7,5 @@ python3 s2_marker_trends.py
 python3 s3_pi_panel.py "${PI_PER_FIELD:-100}" 1500
 python3 s4_industry_uptake.py 150
 python3 s5_censoring.py "${DATA_CUTOFF:-2026-12-01}" "${DB_LAG:-12}"
+python3 s6_homogeneity.py
+python3 s7_event_study.py
