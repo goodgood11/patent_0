@@ -18,6 +18,7 @@ import matplotlib.pyplot as plt
 import openalex as oa
 from config import OUT
 from did import twfe_event
+from detector import Detector
 
 ML_RE = re.compile(r"\b(machine learning|deep learning|neural network\w*|artificial intelligence|"
                    r"natural language|NLP|language model\w*|transformer\w*|BERT|python|github|"
@@ -45,6 +46,18 @@ expo = pre.groupby("pi").ml.mean().rename("exposure_raw")
 print(f"사전 논문 노출 판정 {pre.ml.notna().mean():.1%}; PI 노출도 분포:\n", expo.describe().round(3).to_string())
 print("분야별 평균 노출도:\n", pre.groupby("pi_field").ml.mean().round(3).to_string())
 
+# 1b) 전 기간 초록(S6과 같은 질의 → 캐시) + 새 탐지기(S10)
+DET = Detector(OUT / "s10_detector.json")
+txt = {}
+for b in range(0, len(pis), 50):
+    flt = ("authorships.author.id:" + "|".join(pis[b:b + 50]) +
+           ",publication_year:2019-2026,type:article")
+    for x in oa.iter_works(flt, "id,abstract_inverted_index,referenced_works"):
+        txt[x["id"].split("/")[-1]] = oa.abstract_text(x.get("abstract_inverted_index"))
+sc = [DET.score(txt.get(k, ""), y) for k, y in zip(w.work_id, w.year)]
+w["llm2_score"] = [a for a, _ in sc]
+w["llm2_flag"] = [float(b) if a == a else float("nan") for a, b in sc]
+
 # 2) PI×연도 균형 패널
 thr = np.nanpercentile(w.loc[~w.post & w.has_abstract, "marker_per100"], 99)
 w["lenient"] = (w.marker_per100 > thr) & (w.n_distinct_markers >= 1)
@@ -55,6 +68,7 @@ YEARS = list(range(2019, 2027))
 idx = pd.MultiIndex.from_product([ok, YEARS], names=["pi", "year"])
 agg = w[w.pi.isin(ok)].groupby(["pi", "year"]).agg(
     n_papers=("work_id", "size"), marker_per100=("marker_per100", "mean"),
+    llm2_score=("llm2_score", "mean"), llm2_share=("llm2_flag", "mean"),
     lenient_share=("lenient", "mean"), strict_share=("llm_flag", "mean"),
     topic_breadth=("n_topic_subfields", "mean"), cites_norm=("cites_norm", "mean"),
     sim_pre_R1_full=("sim_pre_R1_full", "mean"), sim_pre_R2_content=("sim_pre_R2_content", "mean"),
@@ -70,7 +84,7 @@ for k in YEARS:
         p[f"x_{k}"] = p.exposure * (p.year == k)
 p["x_post"] = p.exposure * (p.year >= 2023)
 
-OUTC = ["marker_per100", "lenient_share", "n_papers", "topic_breadth", "cites_norm",
+OUTC = ["llm2_score", "llm2_share", "marker_per100", "lenient_share", "n_papers", "topic_breadth", "cites_norm",
         "sim_pre_R1_full", "sim_pre_R2_content", "sim_pre_R3_refs"]
 XS = [f"x_{k}" for k in YEARS if k != 2022]
 res, pooled = [], []
@@ -91,7 +105,7 @@ pooled.to_csv(OUT / "s9_exposure_pooled.csv", index=False)
 print("\n노출도 1SD당 사후(2023–26) 효과 (기준 2019–22), 사전 연도 최대 |t|:\n",
       pooled[["sample", "outcome", "beta", "se", "t", "pre_max_abs_t", "n_pi"]].round(4).to_string(index=False))
 
-fig, axes = plt.subplots(2, 4, figsize=(17, 7.5))
+fig, axes = plt.subplots(2, 5, figsize=(21, 7.5))
 for ax, y in zip(axes.flat, OUTC):
     for sample, c, off in (("all", "#4C72B0", -0.1), ("excl_AI", "#C44E52", 0.1)):
         d = res[(res.outcome == y) & (res["sample"] == sample)].sort_values("year")

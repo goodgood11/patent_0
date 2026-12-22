@@ -1,2 +1,3 @@
 .cache_openalex/
 __pycache__/
+.corpus_abstracts.csv.gz

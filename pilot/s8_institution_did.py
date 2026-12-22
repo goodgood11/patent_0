@@ -21,38 +21,17 @@ from config import OUT, ROOT
 from did import cs_dynamic, cs_post
 from homog import sim_to_pre_centroid
 from markers import last_author, marker_stats
+from detector import Detector
 
 K = int(sys.argv[1]) if len(sys.argv) > 1 else 80
 NPERM = 200
 rng = np.random.default_rng(0)
 
-IDS = {  # openalex_query → OpenAlex 기관 ID (수동 확인); 시스템은 산하 캠퍼스로 확장
-    "University of Michigan": ["I27837315"], "Harvard University": ["I136199984"],
-    "University of Hong Kong": ["I889458895"], "City University of Hong Kong": ["I168719708"],
-    "University of California, Irvine": ["I204250578"], "Arizona State University": ["I55732556"],
-    "University of California, San Diego": ["I36258959"], "Yale University": ["I32971472"],
-    "Stanford University": ["I97018004"],
-    "California State University system": ["I118839592", "I135369504", "I142934699", "I149919469",
-        "I157638225", "I158011677", "I184813773", "I192389796", "I194388944", "I197875241",
-        "I226560621", "I230604491", "I26538001", "I27825529", "I290598920", "I36053171",
-        "I43369023", "I43522216", "I51504820", "I59897056", "I67328108", "I71838634",
-        "I98947143"],
-    "Northeastern University": ["I12912129"],
-    "London School of Economics and Political Science": ["I909854389"],
-    "Duke University": ["I170897317"], "Politecnico di Torino": ["I177477856"],
-    "University of Amsterdam": ["I887064364"], "Indiana University": ["I4210119109"],
-    "Keimyung University": ["I52010207"], "Soongsil University": ["I141371507"],
-    "Syracuse University": ["I70983195"], "University of Oxford": ["I40120149"],
-    "University of Pittsburgh": ["I170201317"], "Chulalongkorn University": ["I158708052"],
-    "University of Tartu": ["I56085075"], "Dartmouth College": ["I107672454"],
-    "University of Utah": ["I223532165"],
-    "University of Colorado system": ["I188538660", "I888729015", "I921990950"],
-    "Drexel University": ["I72816309"],
-}
-
 adopt = pd.read_csv(ROOT / "data" / "institution_ai_adoption.csv", parse_dates=["adopt_date"])
-adopt = adopt[adopt.researcher_access.isin(["yes", "partial"]) & adopt.adopt_date.notna()]
-adopt = adopt[adopt.institution.isin(IDS)]
+adopt = adopt[adopt.researcher_access.isin(["yes", "partial"]) & adopt.adopt_date.notna()
+              & adopt.openalex_ids.notna()]
+# 시스템(CSU, CU)은 산하 캠퍼스 ID 목록('|' 구분)으로 저장되어 있음
+IDS = {r.institution: r.openalex_ids.split("|") for r in adopt.itertuples()}
 
 
 def half(ts):
@@ -117,6 +96,10 @@ w["post_chatgpt"] = w.pub_date > "2022-11-30"
 thr = np.nanpercentile(w.loc[~w.post_chatgpt & w.has_abstract, "marker_per100"], 99)
 w["lenient"] = (w.marker_per100 > thr) & (w.n_distinct >= 1)
 w["strict"] = (w.marker_per100 > thr) & (w.n_distinct >= 2)
+# 새 탐지기(S10): 연도별 재보정 과잉 어휘
+DET = Detector(OUT / "s10_detector.json")
+w["llm2_score"], w["llm2_flag"] = zip(*[DET.score(t, y) for t, y in zip(w.text, w.year)])
+w["llm2_flag"] = w.llm2_flag.astype(float).where(w.llm2_score.notna())
 # PI의 주 분야(사전기간 최빈 분야)
 pf = w[w.year <= 2021].groupby("pi").field.agg(lambda s: s.mode().iat[0])
 w["pi_field"] = w.pi.map(pf).fillna("NA")
@@ -138,11 +121,12 @@ elig = set(npre[npre >= 2].index) & set(w[w.post_chatgpt].pi) & stay
 print(f"\n분석 PI(사전 2편 이상·사후 논문 있음·기관 잔류): {len(elig)}명, 임계값 {thr:.3f}")
 
 PERIODS = list(range(2019 * 2, 2026 * 2 + 2))
-OUTC = ["n_papers", "marker_per100", "lenient_share", "topic_breadth", "cites_norm",
+OUTC = ["n_papers", "llm2_score", "llm2_share", "marker_per100", "lenient_share", "topic_breadth", "cites_norm",
         "sim_pre_R1_full", "sim_pre_R2_content", "sim_pre_R3_refs"]
 idx = pd.MultiIndex.from_product([sorted(elig), PERIODS], names=["pi", "period"])
 agg = w[w.pi.isin(elig)].groupby(["pi", "period"]).agg(
     n_papers=("work_id", "size"), marker_per100=("marker_per100", "mean"),
+    llm2_score=("llm2_score", "mean"), llm2_share=("llm2_flag", "mean"),
     lenient_share=("lenient", "mean"), topic_breadth=("n_topic_subfields", "mean"),
     cites_norm=("cites_norm", "mean"), sim_pre_R1_full=("sim_pre_R1_full", "mean"),
     sim_pre_R2_content=("sim_pre_R2_content", "mean"), sim_pre_R3_refs=("sim_pre_R3_refs", "mean"))
@@ -188,7 +172,7 @@ res.to_csv(OUT / "s8_event_study.csv", index=False)
 summ.to_csv(OUT / "s8_event_summary.csv", index=False)
 print("\n기관 도입 → 사후(도입 반기 포함 4개 반기) 평균 ATT, 순열 p값:\n", summ.round(4).to_string(index=False))
 
-fig, axes = plt.subplots(2, 4, figsize=(17, 7.5))
+fig, axes = plt.subplots(2, 5, figsize=(21, 7.5))
 for ax, y in zip(axes.flat, OUTC):
     d = res[(res.outcome == y) & res.e.between(-8, 5)].sort_values("e")
     ax.fill_between(d.e, d.perm_lo, d.perm_hi, color="grey", alpha=0.25, label="permutation 95%")
