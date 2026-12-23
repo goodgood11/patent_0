@@ -19,6 +19,8 @@
   옵션: --model claude-opus-5-6 --workers 8
   외부(예: Claude Code 세션)에서 만든 재작성본: .cache_rewrites.jsonl에 {"id","mode","model":<라벨>,"text"}로 넣고
   python3 s11_validate_detector.py --n 300 --cache-label <라벨>
+  다른 회사 모델: --provider openai --model <모델> (OPENAI_API_KEY) / --provider gemini --model <모델> (GEMINI_API_KEY)
+  여러 모델 합산: --pool 라벨1,라벨2,... --tag pooled
 
 주의: 현재 모델로 만든 재작성본은 2024년 사용자가 쓴 모델과 문체가 다를 수 있다.
 --model 을 바꿔 여러 모델로 돌리면 이 민감도를 볼 수 있다.
@@ -64,11 +66,61 @@ def load_cache():
     return out
 
 
-def rewrite_all(src, modes, model, workers):
+def http_rewrite(provider, model, mode, text):
+    """OpenAI / Gemini REST 호출. 키는 환경변수(OPENAI_API_KEY, GEMINI_API_KEY)나
+    네트워크 프록시가 넣어 주는 인증 헤더로 전달된다."""
+    import os, requests
+    if provider == "openai":
+        key = os.environ.get("OPENAI_API_KEY", "proxy-injected")
+        body = {"model": model, "messages": [{"role": "system", "content": PROMPTS[mode]},
+                                             {"role": "user", "content": text}]}
+        r = requests.post("https://api.openai.com/v1/chat/completions", json=body, timeout=180,
+                          headers={"Authorization": f"Bearer {key}"})
+        r.raise_for_status()
+        ch = r.json()["choices"][0]
+        if ch.get("finish_reason") != "stop":
+            return None, ch.get("finish_reason")
+        return ch["message"]["content"].strip(), r.json().get("model", model)
+    if provider == "gemini":
+        key = os.environ.get("GEMINI_API_KEY", "proxy-injected")
+        body = {"systemInstruction": {"parts": [{"text": PROMPTS[mode]}]},
+                "contents": [{"role": "user", "parts": [{"text": text}]}]}
+        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                          json=body, timeout=180, headers={"x-goog-api-key": key})
+        r.raise_for_status()
+        c = r.json()["candidates"][0]
+        if c.get("finishReason") != "STOP":
+            return None, c.get("finishReason")
+        return "".join(p.get("text", "") for p in c["content"]["parts"]).strip(), r.json().get("modelVersion", model)
+    raise ValueError(provider)
+
+
+def rewrite_all(src, modes, model, workers, provider="anthropic", label=None):
+    label = label or model
     cache = load_cache()
-    todo = [(r.id, m, r.text) for r in src.itertuples() for m in modes if (r.id, m, model) not in cache]
+    todo = [(r.id, m, r.text) for r in src.itertuples() for m in modes if (r.id, m, label) not in cache]
     print(f"재작성 필요 {len(todo)}건 (캐시 {len(cache)}건)")
     if not todo:
+        return cache
+    if provider != "anthropic":
+        import requests
+        with open(CACHE, "a") as f, ThreadPoolExecutor(workers) as ex:
+            futs = {ex.submit(http_rewrite, provider, model, m, t): (i, m) for i, m, t in todo}
+            for n, fu in enumerate(as_completed(futs), 1):
+                wid, mode = futs[fu]
+                try:
+                    out, info = fu.result()
+                except requests.HTTPError as e:
+                    print(f"  {wid} {mode}: HTTP {e.response.status_code} {e.response.text[:150]}"); continue
+                except requests.RequestException as e:
+                    print(f"  {wid} {mode}: 연결 오류 {str(e)[:120]}"); continue
+                if out is None:
+                    print(f"  {wid} {mode}: 종료 사유 {info}"); continue
+                f.write(json.dumps({"id": wid, "mode": mode, "model": label, "served_by": info, "text": out}) + "\n")
+                f.flush()
+                cache[(wid, mode, label)] = out
+                if n % 50 == 0:
+                    print(f"  {n}/{len(todo)}")
         return cache
     import anthropic
     client = anthropic.Anthropic()
@@ -100,9 +152,9 @@ def rewrite_all(src, modes, model, workers):
                 print(f"  연결 오류: {str(e)[:120]}"); continue
             if out is None:
                 print(f"  {wid} {mode}: stop_reason={info}"); continue
-            f.write(json.dumps({"id": wid, "mode": mode, "model": model, "served_by": info, "text": out}) + "\n")
+            f.write(json.dumps({"id": wid, "mode": mode, "model": label, "served_by": info, "text": out}) + "\n")
             f.flush()
-            cache[(wid, mode, model)] = out
+            cache[(wid, mode, label)] = out
             if i % 50 == 0:
                 print(f"  {i}/{len(todo)}")
     return cache
@@ -137,6 +189,9 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--export-sample", help="표본을 JSON으로 저장(외부에서 재작성할 때)")
     ap.add_argument("--cache-label", help="캐시의 model 라벨(기본: --model). 외부 재작성본을 쓸 때 지정")
+    ap.add_argument("--provider", default="anthropic", choices=["anthropic", "openai", "gemini"])
+    ap.add_argument("--pool", help="쉼표로 구분한 캐시 라벨들. 여러 모델의 재작성본을 합쳐 Q로 쓴다(재작성 호출 없음)")
+    ap.add_argument("--tag", default="", help="출력 파일 이름 뒤에 붙일 꼬리표")
     a = ap.parse_args()
     modes = a.modes.split(",")
 
@@ -161,21 +216,29 @@ def main():
     if a.dry_run:
         return
 
-    label = a.cache_label or a.model
-    cache = rewrite_all(src, modes, label, a.workers)
-    a.model = label
+    if a.pool:
+        labels = a.pool.split(",")
+        cache = load_cache()
+    else:
+        labels = [a.cache_label or a.model]
+        cache = rewrite_all(src, modes, a.model, a.workers, a.provider, labels[0])
+    get = lambda i, mode: [cache[(i, mode, L)] for L in labels if (i, mode, L) in cache]
+    sfx = f"_{a.tag}" if a.tag else ""
     det = Detector(OUT / "s10_detector.json")
     rows = []
-    for mode in modes:
-        rw = [(r.id, cache.get((r.id, mode, a.model))) for r in src.itertuples()]
+    for L in labels:
+      for mode in modes:
+        rw = [(r.id, cache.get((r.id, mode, L))) for r in src.itertuples()]
         rw = [(i, t) for i, t in rw if t]
+        if not rw:
+            continue
         orig = src.set_index("id").loc[[i for i, _ in rw], "text"].tolist()
         for y in YEARS:
             k = str(y)
             so = np.array([det.raw_score(t, k) for t in orig])
             sr = np.array([det.raw_score(t, k) for t in [t for _, t in rw]])
             thr = det.thr[k]
-            rows.append({"mode": mode, "year_vocab": y, "n": len(rw),
+            rows.append({"model": L, "mode": mode, "year_vocab": y, "n": len(rw),
                          "fpr_original": np.nanmean(so > thr), "tpr_rewrite": np.nanmean(sr > thr)})
     val = pd.DataFrame(rows)
 
@@ -192,8 +255,7 @@ def main():
     fit = set(rng.choice(ids, len(ids) // 2, replace=False))
     alphas = []
     for mode in modes:
-        fit_rw = [cache.get((i, mode, a.model)) for i in ids if i in fit]
-        fit_rw = [t for t in fit_rw if t]
+        fit_rw = [t for i in ids if i in fit for t in get(i, mode)]
         fit_hu = src[src.id.isin(fit)].text.tolist()
         hu_ref = pre[~pre.text.isin(src.text)].text.tolist()          # 표본 밖 사전 초록 = P
         from collections import Counter
@@ -204,7 +266,7 @@ def main():
         keep = np.abs(lr) >= np.log(2)
         vocab = [w for w, k in zip(vocab, keep) if k]
         P = occ(hu_ref, vocab).mean(0)
-        Q = occ([cache.get((i, mode, a.model)) for i in ids if i not in fit and cache.get((i, mode, a.model))], vocab).mean(0)
+        Q = occ([t for i in ids if i not in fit for t in get(i, mode)], vocab).mean(0)
         print(f"\n[{mode}] 분포 추정 어휘 {len(vocab)}개 (LLM 쪽 상위: "
               + ", ".join(np.array(vocab)[np.argsort(-(Q - P))][:15]) + ")")
         # 검증: 사전 연도(2019–2022)는 α≈0, 표본 밖 재작성본은 α≈1이어야 함
@@ -216,8 +278,8 @@ def main():
     al = pd.DataFrame(alphas)
     print("\n분포 기반 LLM 비율 α (사전 연도는 0 근처여야 정상):\n", al.round(3).to_string(index=False))
 
-    val.to_csv(OUT / "s11_detector_validation.csv", index=False)
-    al.to_csv(OUT / "s11_alpha_distributional.csv", index=False)
+    val.to_csv(OUT / f"s11_detector_validation{sfx}.csv", index=False)
+    al.to_csv(OUT / f"s11_alpha_distributional{sfx}.csv", index=False)
 
     import matplotlib; matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -230,8 +292,8 @@ def main():
     ax.plot(lb.year, 100 * lb.lower_bound_delta, "k--", marker="s", label="S10 lower bound (rare words)")
     ax.axvline(2022.9, color="grey", lw=0.8); ax.set_ylabel("% of abstracts"); ax.legend(fontsize=8)
     ax.set_title("LLM share: distributional estimate vs excess-vocabulary lower bound")
-    fig.tight_layout(); fig.savefig(OUT / "s11_validation.png", dpi=150)
-    print("저장:", OUT / "s11_validation.png")
+    fig.tight_layout(); fig.savefig(OUT / f"s11_validation{sfx}.png", dpi=150)
+    print("저장:", OUT / f"s11_validation{sfx}.png")
 
 
 if __name__ == "__main__":
