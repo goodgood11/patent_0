@@ -192,6 +192,25 @@ def mle_alpha(o, n, P, Q):
     return a, grid[ok].min(), grid[ok].max()
 
 
+def mle_mixture(o, n, P, Qs, step=0.005):
+    """모델별 성분을 따로 두는 혼합: m = (1 − Σa_k)P + Σ a_k Q_k (성분 2개까지, 단순체 격자 MLE).
+    반환: 성분별 α, 합계 α와 그 우도비 95% 구간(프로파일)."""
+    g = np.arange(0, 1 + 1e-9, step)
+    if len(Qs) == 1:
+        a, lo, hi = mle_alpha(o, n, P, Qs[0])
+        return [a], a, lo, hi
+    A1, A2 = np.meshgrid(g, g, indexing="ij")
+    ok = A1 + A2 <= 1 + 1e-9
+    a1, a2 = A1[ok], A2[ok]
+    m = np.clip((1 - a1 - a2)[:, None] * P + a1[:, None] * Qs[0] + a2[:, None] * Qs[1], 1e-6, 1 - 1e-6)
+    ll = (n * (o * np.log(m) + (1 - o) * np.log(1 - m))).sum(1)
+    b = ll.argmax()
+    tot = np.round(a1 + a2, 6)
+    prof = pd.Series(ll).groupby(tot).max()
+    keep = prof.index[prof.values >= ll.max() - 1.92]
+    return [a1[b], a2[b]], a1[b] + a2[b], keep.min(), keep.max()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=600)
@@ -203,6 +222,7 @@ def main():
     ap.add_argument("--cache-label", help="캐시의 model 라벨(기본: --model). 외부 재작성본을 쓸 때 지정")
     ap.add_argument("--provider", default="anthropic", choices=["anthropic", "openai", "gemini"])
     ap.add_argument("--pool", help="쉼표로 구분한 캐시 라벨들. 여러 모델의 재작성본을 합쳐 Q로 쓴다(재작성 호출 없음)")
+    ap.add_argument("--mixture", action="store_true", help="--pool 라벨마다 성분을 따로 두는 혼합 추정")
     ap.add_argument("--tag", default="", help="출력 파일 이름 뒤에 붙일 꼬리표")
     a = ap.parse_args()
     modes = a.modes.split(",")
@@ -287,6 +307,31 @@ def main():
             o = occ(texts, vocab).mean(0)
             al, lo, hi = mle_alpha(o, len(texts), P, Q)
             alphas.append({"mode": mode, "year": y, "alpha": al, "lo95": lo, "hi95": hi, "n_docs": len(texts)})
+    if a.mixture and len(labels) > 1:
+        alphas = []
+        for mode in modes:
+            hu_ref = pre[~pre.text.isin(src.text)].text.tolist()
+            fit_hu = src[src.id.isin(fit)].text.tolist()
+            from collections import Counter
+            vocab = set()
+            for L in labels:            # 모델별로 고른 어휘의 합집합
+                fr = [cache[(i, mode, L)] for i in ids if i in fit and (i, mode, L) in cache]
+                c = Counter(w for t in fr + fit_hu for w in set(x.lower() for x in TOK.findall(t)))
+                vv = [w for w, k in c.items() if k >= 10]
+                Qf = occ(fr, vv).mean(0); Pf = occ(fit_hu, vv).mean(0)
+                vocab |= {w for w, r in zip(vv, np.abs(np.log((Qf + 1e-3) / (Pf + 1e-3)))) if r >= np.log(2)}
+            vocab = sorted(vocab)
+            P = occ(hu_ref, vocab).mean(0)
+            Qs = [occ([cache[(i, mode, L)] for i in ids if i not in fit and (i, mode, L) in cache], vocab).mean(0)
+                  for L in labels]
+            print(f"\n[{mode}] 혼합 추정 어휘 {len(vocab)}개")
+            for y in range(2019, 2027):
+                texts = ev[ev.year == y].text.tolist()
+                o = occ(texts, vocab).mean(0)
+                comp, tot, lo, hi = mle_mixture(o, len(texts), P, Qs)
+                row = {"mode": mode, "year": y, "alpha": tot, "lo95": lo, "hi95": hi, "n_docs": len(texts)}
+                row.update({f"a_{L}": v for L, v in zip(labels, comp)})
+                alphas.append(row)
     al = pd.DataFrame(alphas)
     print("\n분포 기반 LLM 비율 α (사전 연도는 0 근처여야 정상):\n", al.round(3).to_string(index=False))
 
