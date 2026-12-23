@@ -174,6 +174,24 @@ Artificial Intelligence(1702)는 참조집단(`AI_ref`)입니다. 'LLM을 연구
 - Michigan, Harvard(연차보고서), EDUCAUSE 페이지는 봇 차단 때문에 열 수 없었고, 데이터에서 제외했습니다.
 - **결론:** 공개 자료만으로는 2SLS를 할 수 없습니다. 기관 IT 부서에 월별·학과별 활성화 데이터를 요청해야 합니다.
 
+### 13. 탐지기 검증 스크립트 (S11, 실행 대기)
+`pilot/s11_validate_detector.py`로 검증합니다. 2019–2022년 평가용 초록 595편을 Claude로 두 방식(가벼운 교정, 전면 재작성)으로 다시 쓰고, 그 결과로 세 가지를 계산합니다.
+1. 연도별 어휘에서 원본의 위양성률(FPR)과 재작성본의 참양성률(TPR)
+2. 보정 비율 α_flag = (관측 플래그율 − FPR) / (TPR − FPR)
+3. Liang et al. 방식의 분포 기반 α(단어 출현 기준). 2019–2022년이 0 근처로 나오는지가 검증 기준입니다.
+
+- **실행 조건:** Claude API 키가 필요합니다. 클라우드 세션에서는 키를 넣을 수 없어 로컬에서 실행합니다.
+  - 예상 비용: 기본 모델 claude-opus-5-6으로 약 15달러
+  - 재작성본은 `.cache_rewrites.jsonl`에 저장되므로, 다시 실행해도 같은 요청에 재과금되지 않습니다.
+```
+pip install -r pilot/requirements.txt
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+cd pilot && python3 s11_validate_detector.py --dry-run && python3 s11_validate_detector.py
+```
+
+### IT 부서 데이터 요청서
+34개 기관 IT 부서에 보낼 요청서(영문)를 Claude 문서로 작성했습니다. 요청 항목, 개인정보 처리 조건, CSV 양식, 기관별 발송 상태 추적표가 들어 있습니다.
+
 ### 논문 초안
 Scientometrics 투고용 초안 "Measuring LLM adoption in science: vocabulary drift, mechanical bias and style confounds"를 Claude 문서로 작성했습니다(영문).
 
