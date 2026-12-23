@@ -19,7 +19,7 @@
   옵션: --model claude-opus-5-6 --workers 8
   외부(예: Claude Code 세션)에서 만든 재작성본: .cache_rewrites.jsonl에 {"id","mode","model":<라벨>,"text"}로 넣고
   python3 s11_validate_detector.py --n 300 --cache-label <라벨>
-  다른 회사 모델: --provider openai --model <모델> (OPENAI_API_KEY) / --provider gemini --model <모델> (GEMINI_API_KEY)
+  다른 회사 모델: --provider openai --model <모델> (OPENAI_API_KEY) / --provider gemini --model <모델> (GEMINI_API_KEY, OpenAI 호환 엔드포인트)
   여러 모델 합산: --pool 라벨1,라벨2,... --tag pooled
 
 주의: 현재 모델로 만든 재작성본은 2024년 사용자가 쓴 모델과 문체가 다를 수 있다.
@@ -66,7 +66,19 @@ def load_cache():
     return out
 
 
-def http_rewrite(provider, model, mode, text):
+def http_rewrite(provider, model, mode, text, tries=6):
+    """일시 과부하(429/5xx)는 지수 대기 후 재시도한다."""
+    import time, requests
+    for k in range(tries):
+        try:
+            return _http_rewrite(provider, model, mode, text)
+        except requests.HTTPError as e:
+            if e.response.status_code in (429, 500, 502, 503, 504) and k < tries - 1:
+                time.sleep(min(60, 4 * 2 ** k)); continue
+            raise
+
+
+def _http_rewrite(provider, model, mode, text):
     """OpenAI / Gemini REST 호출. 키는 환경변수(OPENAI_API_KEY, GEMINI_API_KEY)나
     네트워크 프록시가 넣어 주는 인증 헤더로 전달된다."""
     import os, requests
@@ -81,17 +93,17 @@ def http_rewrite(provider, model, mode, text):
         if ch.get("finish_reason") != "stop":
             return None, ch.get("finish_reason")
         return ch["message"]["content"].strip(), r.json().get("model", model)
-    if provider == "gemini":
+    if provider == "gemini":   # OpenAI 호환 엔드포인트 (Authorization: Bearer)
         key = os.environ.get("GEMINI_API_KEY", "proxy-injected")
-        body = {"systemInstruction": {"parts": [{"text": PROMPTS[mode]}]},
-                "contents": [{"role": "user", "parts": [{"text": text}]}]}
-        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                          json=body, timeout=180, headers={"x-goog-api-key": key})
+        body = {"model": model, "messages": [{"role": "system", "content": PROMPTS[mode]},
+                                             {"role": "user", "content": text}]}
+        r = requests.post("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                          json=body, timeout=180, headers={"Authorization": f"Bearer {key}"})
         r.raise_for_status()
-        c = r.json()["candidates"][0]
-        if c.get("finishReason") != "STOP":
-            return None, c.get("finishReason")
-        return "".join(p.get("text", "") for p in c["content"]["parts"]).strip(), r.json().get("modelVersion", model)
+        ch = r.json()["choices"][0]
+        if ch.get("finish_reason") != "stop":
+            return None, ch.get("finish_reason")
+        return ch["message"]["content"].strip(), r.json().get("model", model)
     raise ValueError(provider)
 
 
