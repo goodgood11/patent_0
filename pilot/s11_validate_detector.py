@@ -17,6 +17,8 @@
   python3 s11_validate_detector.py --dry-run        # 표본·비용 추정만 (API 호출 없음)
   python3 s11_validate_detector.py --n 600          # 실제 실행 (ANTHROPIC_API_KEY 또는 `ant auth login` 필요)
   옵션: --model claude-opus-5-6 --workers 8
+  외부(예: Claude Code 세션)에서 만든 재작성본: .cache_rewrites.jsonl에 {"id","mode","model":<라벨>,"text"}로 넣고
+  python3 s11_validate_detector.py --n 300 --cache-label <라벨>
 
 주의: 현재 모델로 만든 재작성본은 2024년 사용자가 쓴 모델과 문체가 다를 수 있다.
 --model 을 바꿔 여러 모델로 돌리면 이 민감도를 볼 수 있다.
@@ -63,11 +65,13 @@ def load_cache():
 
 
 def rewrite_all(src, modes, model, workers):
-    import anthropic
-    client = anthropic.Anthropic()
     cache = load_cache()
     todo = [(r.id, m, r.text) for r in src.itertuples() for m in modes if (r.id, m, model) not in cache]
     print(f"재작성 필요 {len(todo)}건 (캐시 {len(cache)}건)")
+    if not todo:
+        return cache
+    import anthropic
+    client = anthropic.Anthropic()
 
     def call(item):
         wid, mode, text = item
@@ -131,15 +135,17 @@ def main():
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--modes", default="polish,rewrite")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--export-sample", help="표본을 JSON으로 저장(외부에서 재작성할 때)")
+    ap.add_argument("--cache-label", help="캐시의 model 라벨(기본: --model). 외부 재작성본을 쓸 때 지정")
     a = ap.parse_args()
     modes = a.modes.split(",")
 
     ev = load_eval_half()
     pre = ev[ev.year <= 2022]
     # 분야 균등 표본
-    src = (pre.groupby("field", group_keys=False)
-              .apply(lambda g: g.sample(min(len(g), a.n // pre.field.nunique()), random_state=2026))
-              .reset_index(drop=True))
+    k = a.n // pre.field.nunique()
+    src = pd.concat([g.sample(min(len(g), k), random_state=2026) for _, g in pre.groupby("field")],
+                    ignore_index=True)
     src = src.assign(id=src.index.map(lambda i: f"s11_{i}"))
     ntok = src.text.str.split().str.len()
     print(f"표본 {len(src)}편 × {len(modes)}가지 = 요청 {len(src) * len(modes)}건, 초록 평균 {ntok.mean():.0f}단어")
@@ -149,10 +155,15 @@ def main():
     price = {"claude-opus-5-6": (4, 20), "claude-sonnet-5-6": (2, 10), "claude-haiku-5-5": (0.1, 0.5)}.get(a.model)
     if price:
         print(f"예상 비용({a.model}): 약 ${(tin * price[0] + tout * price[1]) / 1e6:.0f}")
+    if a.export_sample:
+        src[["id", "field", "year", "text"]].to_json(a.export_sample, orient="records", force_ascii=False)
+        print("표본 저장:", a.export_sample)
     if a.dry_run:
         return
 
-    cache = rewrite_all(src, modes, a.model, a.workers)
+    label = a.cache_label or a.model
+    cache = rewrite_all(src, modes, label, a.workers)
+    a.model = label
     det = Detector(OUT / "s10_detector.json")
     rows = []
     for mode in modes:
