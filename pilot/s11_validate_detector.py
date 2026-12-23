@@ -192,23 +192,41 @@ def mle_alpha(o, n, P, Q):
     return a, grid[ok].min(), grid[ok].max()
 
 
-def mle_mixture(o, n, P, Qs, step=0.005):
-    """모델별 성분을 따로 두는 혼합: m = (1 − Σa_k)P + Σ a_k Q_k (성분 2개까지, 단순체 격자 MLE).
-    반환: 성분별 α, 합계 α와 그 우도비 95% 구간(프로파일)."""
-    g = np.arange(0, 1 + 1e-9, step)
-    if len(Qs) == 1:
+def mle_mixture(o, n, P, Qs):
+    """모델별 성분을 따로 두는 혼합: m = (1 − Σa_k)P + Σ a_k Q_k (성분 K개, 제약 최적화).
+    반환: 성분별 α, 합계 α와 그 우도비 95% 구간(합계에 대한 프로파일 우도)."""
+    from scipy.optimize import minimize
+    K = len(Qs)
+    if K == 1:
         a, lo, hi = mle_alpha(o, n, P, Qs[0])
         return [a], a, lo, hi
-    A1, A2 = np.meshgrid(g, g, indexing="ij")
-    ok = A1 + A2 <= 1 + 1e-9
-    a1, a2 = A1[ok], A2[ok]
-    m = np.clip((1 - a1 - a2)[:, None] * P + a1[:, None] * Qs[0] + a2[:, None] * Qs[1], 1e-6, 1 - 1e-6)
-    ll = (n * (o * np.log(m) + (1 - o) * np.log(1 - m))).sum(1)
-    b = ll.argmax()
-    tot = np.round(a1 + a2, 6)
-    prof = pd.Series(ll).groupby(tot).max()
-    keep = prof.index[prof.values >= ll.max() - 1.92]
-    return [a1[b], a2[b]], a1[b] + a2[b], keep.min(), keep.max()
+    Q = np.vstack(Qs)
+
+    def nll(x):
+        m = np.clip((1 - x.sum()) * P + x @ Q, 1e-6, 1 - 1e-6)
+        return -(n * (o * np.log(m) + (1 - o) * np.log(1 - m))).sum()
+
+    def fit(total=None):
+        cons = [{"type": "ineq", "fun": lambda x: 1 - x.sum()}]
+        if total is not None:
+            cons = [{"type": "eq", "fun": lambda x: x.sum() - total}]
+        best = None
+        for x0 in [np.full(K, 0.02), np.eye(K)[0] * 0.3, np.eye(K)[-1] * 0.3, np.full(K, 0.15)]:
+            if total is not None:
+                x0 = np.full(K, total / K)
+            r = minimize(nll, x0, method="SLSQP", bounds=[(0, 1)] * K, constraints=cons,
+                         options={"ftol": 1e-10, "maxiter": 500})
+            if best is None or r.fun < best.fun:
+                best = r
+        return best
+
+    r = fit()
+    tot = float(r.x.sum())
+    grid = np.arange(max(0, tot - 0.08), min(1, tot + 0.08) + 1e-9, 0.0025)
+    prof = np.array([fit(t).fun for t in grid])
+    keep = grid[prof <= r.fun + 1.92]
+    lo, hi = (keep.min(), keep.max()) if len(keep) else (tot, tot)
+    return list(np.clip(r.x, 0, 1)), tot, lo, hi
 
 
 def main():
