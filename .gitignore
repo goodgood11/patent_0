@@ -2,3 +2,4 @@
 __pycache__/
 .corpus_abstracts.csv.gz
 .cache_rewrites.jsonl
+.cache_s12_*.csv.gz
