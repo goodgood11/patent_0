@@ -1,0 +1,35 @@
+institution,country,included,works_count,type
+University of Hong Kong,HK,yes,215271,education
+University of Michigan,US,yes,1032824,education
+Harvard University,US,yes,956877,education
+City University of Hong Kong,HK,partial,115937,education
+Washington University in St. Louis,US,yes,301500,education
+"University of California, Irvine",US,yes,204667,education
+Arizona State University,US,yes,198471,education
+"University of California, San Diego",US,yes,426498,education
+Yale University,US,yes,405975,education
+Stanford University,US,partial,542953,education
+Chulalongkorn University,TH,yes,161349,education
+"University of Maryland, College Park",US,yes,267291,education
+California State University system,US,yes,3363,education
+Northeastern University,US,yes,103757,education
+London School of Economics and Political Science,GB,yes,77342,education
+Duke University,US,yes,269592,education
+Politecnico di Torino,IT,yes,87713,education
+University of Texas at Austin,US,yes,309065,education
+University of Amsterdam,NL,yes,220499,education
+Keimyung University,KR,yes,26129,education
+Soongsil University,KR,yes,23463,education
+Indiana University,US,yes,109083,education
+UNSW Sydney,AU,partial,299896,education
+University of Oxford,GB,yes,568724,education
+Syracuse University,US,yes,77589,education
+University of Pittsburgh,US,yes,363221,education
+Imperial College London,GB,partial,384217,education
+Dartmouth College,US,yes,76915,education
+University of Tartu,EE,yes,84244,education
+University of Utah,US,yes,220128,education
+University of Colorado system,US,yes,181858,education
+Lund University,SE,yes,302184,education
+Drexel University,US,yes,89336,education
+Utrecht University,NL,partial,259754,education
