@@ -22,6 +22,7 @@
 실행: python3 s12_disclosure_validation.py
 """
 import json
+import os
 from collections import Counter
 
 import numpy as np
@@ -43,7 +44,10 @@ Q_NON = ['"declare that no generative AI was used in the creation of this manusc
          '"declare that no Gen AI was used in the creation of this manuscript"',
          '"generative AI was not used in the creation of this manuscript"']
 Q_ELS = '"during the preparation of this work the authors used"'
-LABELS = ["gpt-4o-2024-08-06", "session-subagent", "gemini-3-flash-preview"]
+# 기본은 세 모델 혼합. S12_LABELS="gpt-4o-2024-08-06,gemini-3-flash-preview" S12_TAG=2fam 처럼 바꿔 돌린다.
+LABELS = os.environ.get("S12_LABELS", "gpt-4o-2024-08-06,session-subagent,gemini-3-flash-preview").split(",")
+TAG = os.environ.get("S12_TAG", "")
+SFX = f"_{TAG}" if TAG else ""
 SUBFIELDS = set(FIELDS.values())
 ANGLO = {"US", "GB", "CA", "AU", "NZ", "IE"}
 
@@ -200,7 +204,7 @@ def main():
                         r[f"a_{mode}_{L.split('-')[0]}"] = v
                 rows.append(r)
     res = pd.DataFrame(rows)
-    res.to_csv(OUT / "s12_disclosure_alpha.csv", index=False)
+    res.to_csv(OUT / f"s12_disclosure_alpha{SFX}.csv", index=False)
     show = ["design", "group", "subset", "year", "n", "rare_any", "flag", "alpha_polish", "lo_polish", "hi_polish",
             "alpha_rewrite", "lo_rewrite", "hi_rewrite"]
     print(res[show].round(3).to_string(index=False))
@@ -226,7 +230,7 @@ def main():
             out.append({"design": des, "outcome": v, "diff_use_minus_ctrl": b, "se_cluster_journal": se,
                         "z": b / se, "n": len(d), "cells": d.cell.nunique(), "journals": d.source_id.nunique()})
     fe = pd.DataFrame(out)
-    fe.to_csv(OUT / "s12_disclosure_within_journal.csv", index=False)
+    fe.to_csv(OUT / f"s12_disclosure_within_journal{SFX}.csv", index=False)
     print("\n학술지×연도 고정효과 차이 (USE − 대조):\n", fe.round(4).to_string(index=False))
 
 
